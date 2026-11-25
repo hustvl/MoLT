@@ -1,0 +1,8 @@
+{
+  "repository": "https://github.com/erogol/BlaGPT.git",
+  "commit": "f89d38c5dba3938a048ef0f5a4dd09d18216f96d",
+  "commit_date": "2026-11-19T15:45:06+00:00",
+  "checkout": "Official shallow clone, with additive U-MoLT files only",
+  "model_entry": "bla_gpt/u_molt.py",
+  "registered_model": "umolt"
+}

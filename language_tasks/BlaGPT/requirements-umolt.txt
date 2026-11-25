@@ -1,0 +1,5 @@
+# Dependencies for u_molt.py and BlaGPT's binary-shard train.py entry point.
+# Install the appropriate PyTorch build for your target CPU/CUDA machine.
+torch>=2.2
+coqpit==0.0.17
+numpy
