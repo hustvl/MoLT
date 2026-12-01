@@ -232,8 +232,9 @@ If you find MoLT useful in your research or applications, please consider giving
 
 ```bibtex
 @article{zhu2026molt,
-  title   = {Mixture-of-Loops Transformer},
-  author  = {Zhu, Lianghui and Wang, Shijie and Wang, Xinggang and Bai, Jinze and Wang, Bo and Bai, Xiang},
-  year    = {2026}
+  title={Mixture-of-Loops Transformer},
+  author={Zhu, Lianghui and Wang, Shijie and Wang, Xinggang and Bai, Jinze and Wang, Bo and Bai, Xiang},
+  journal={arXiv preprint arXiv:2611.34923},
+  year={2026}
 }
 ```
