@@ -1,3 +1,7 @@
 .DS_Store
 __pycache__/
 *.py[cod]
+
+# Local decoding validation reports and HTML share bundles
+/reports/decoding_*/
+/.trae-html-share-packages/

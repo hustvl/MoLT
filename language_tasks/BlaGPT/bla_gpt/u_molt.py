@@ -1,9 +1,9 @@
 """Minimal U-shaped Mixture-of-Loops Transformer for BlaGPT.
 
-Loop KV: restart from embeddings; read the preceding encoder source at j < t.
+Loop KV: restart from embeddings; read Memory KV projected from z^{r-1} at j < t.
 MoLA: one softmax over sequence KV and same-token, current-loop depth KV.
-MoLT Decoder: initialize from raw encoder output; cross-attend to its normalized
-source at j <= t, with separate KV projections in every decoder layer.
+MoLT Decoder: initialize from raw encoder output X^{r,L_E}; read Decoder KV
+projected from z^r at j <= t, with separate projections in every decoder layer.
 
 Targets are already shifted by BlaGPT's loader.
 """
@@ -61,7 +61,7 @@ class UMoLTConfig(Coqpit):
 
     num_loops: int = 2
     num_eval_loops: int = 2
-    detach_loop_memory: bool = True
+    detach_loop_feedback: bool = True
     loop_loss_weights: List[float] = field(default_factory=lambda: [1.0, 2.0])
     # None: all encoder layers use Loop KV; MoLA readers follow Loop KV layers.
     loop_kv_layers: Optional[List[int]] = None
@@ -89,13 +89,13 @@ class UMoLTConfig(Coqpit):
         return self.intermediate_size or 256 * ((size + 255) // 256)
 
     @property
-    def feedback_ids(self):
+    def loop_kv_ids(self):
         return tuple(range(self.num_encoder_layers) if self.loop_kv_layers is None
                      else self.loop_kv_layers)
 
     @property
-    def reader_ids(self):
-        return self.feedback_ids if self.mola_layers is None else tuple(self.mola_layers)
+    def mola_ids(self):
+        return self.loop_kv_ids if self.mola_layers is None else tuple(self.mola_layers)
 
     def check_values(self):
         for name in ("vocab_size", "hidden_size", "num_heads", "num_kv_heads",
@@ -166,13 +166,13 @@ def _append_kv(previous, current):
     return tuple(torch.cat((a, b), dim=1) for a, b in zip(previous, current))
 
 
-def _joint_attention(q, kv, positions, *, strict=False, depth=()):
+def _joint_attention(q, sequence_kv, positions, *, strict=False, depth_kv=()):
     """One normalization for sequence and depth; fully masked rows return zero.
 
     q: [B, Tq, Hq, D]; sequence KV: [B, Tk, Hkv, D]; each depth slot is
     [B, Tq, Hkv, D]. A writer applies key normalization/RoPE exactly once.
     """
-    k, v = kv
+    k, v = sequence_kv
     groups = q.shape[2] // k.shape[2]
     k, v = (a.repeat_interleave(groups, dim=2) for a in (k, v))
     qa = q.to(_acc_dtype(q))
@@ -181,8 +181,8 @@ def _joint_attention(q, kv, positions, *, strict=False, depth=()):
                else key_positions[None] <= positions[:, None])
     seq = torch.einsum("bqhd,bkhd->bhqk", qa, k.to(qa.dtype)) / math.sqrt(q.shape[-1])
     seq = seq.masked_fill(~allowed[None, None], -torch.inf)
-    if depth:
-        dk, dv = (torch.stack([slot[i] for slot in depth], dim=2)
+    if depth_kv:
+        dk, dv = (torch.stack([slot[i] for slot in depth_kv], dim=2)
                   .repeat_interleave(groups, dim=3) for i in (0, 1))
         dep = torch.einsum("bqhd,bqlhd->bhql", qa, dk.to(qa.dtype)) / math.sqrt(q.shape[-1])
         probs = torch.cat((seq, dep), dim=-1).softmax(dim=-1)
@@ -196,7 +196,8 @@ def _joint_attention(q, kv, positions, *, strict=False, depth=()):
     return out.to(q.dtype)
 
 
-class SwiGLU(nn.Module):
+class SwiGLUFFN(nn.Module):
+    """The FFN sublayer in Eqs. (1) and (2), using SwiGLU."""
     def __init__(self, config):
         super().__init__()
         self.gate_proj = nn.Linear(config.hidden_size, config.ffn_size, bias=False)
@@ -207,24 +208,15 @@ class SwiGLU(nn.Module):
         return self.down_proj(F.silu(self.gate_proj(x)) * self.up_proj(x))
 
 
-class MoLA(nn.Module):
-    """Mixture-of-Loops Attention: GQA, QK normalization, RoPE, and optional Loop KV."""
-    def __init__(self, config, feedback=False):
+class _MoLTAttention(nn.Module):
+    """Shared query and output operations for MoLA and causal cross-attention."""
+    def __init__(self, config):
         super().__init__()
         self.config = config
-        self.feedback = feedback
-        width, kv_width = config.hidden_size, config.num_kv_heads * config.head_dim
+        width = config.hidden_size
         self.q_proj = nn.Linear(width, width, bias=False)
-        self.k_proj = nn.Linear(width, kv_width, bias=False)
-        self.v_proj = nn.Linear(width, kv_width, bias=False)
         self.o_proj = nn.Linear(width, width, bias=False)
         self.q_norm = RMSNorm(config.head_dim, config.norm_eps) if config.qk_norm else nn.Identity()
-        self.k_norm = RMSNorm(config.head_dim, config.norm_eps) if config.qk_norm else nn.Identity()
-        if feedback:
-            self.memory_k_proj = nn.Linear(width, kv_width, bias=False)
-            self.memory_v_proj = nn.Linear(width, kv_width, bias=False)
-            self.memory_k_norm = (RMSNorm(config.head_dim, config.norm_eps)
-                                  if config.qk_norm else nn.Identity())
 
     def _heads(self, x):
         return x.reshape(x.shape[0], x.shape[1], -1, self.config.head_dim)
@@ -232,23 +224,55 @@ class MoLA(nn.Module):
     def query(self, x, positions):
         return _rope(self.q_norm(self._heads(self.q_proj(x))), positions, self.config.rope_theta)
 
-    def project_kv(self, source, positions):
-        k = self.k_norm(self._heads(self.k_proj(source)))
-        return _rope(k, positions, self.config.rope_theta), self._heads(self.v_proj(source))
+    def output(self, q, sequence_kv, positions, *, strict=False, depth_kv=(), aligned=False):
+        if (aligned and depth_kv and self.config.mola_backend == "auto" and _mola_triton is not None
+                and _mola_triton.can_use_flash_mola(q, *sequence_kv)):
+            depth_k, depth_v = (torch.stack(slots, dim=2) for slots in zip(*depth_kv))
+            out = _mola_triton.flash_mola(q, *sequence_kv, depth_k, depth_v, strict=strict)
+        else:
+            out = _joint_attention(q, sequence_kv, positions, strict=strict, depth_kv=depth_kv)
+        return self.o_proj(out.flatten(2))
 
-    def project_memory(self, source, positions):
-        k = self.memory_k_norm(self._heads(self.memory_k_proj(source)))
-        v = self._heads(self.memory_v_proj(source))
+
+class MoLA(_MoLTAttention):
+    """Mixture-of-Loops Attention with Local KV (Eq. 3) and Memory KV (Eq. 4)."""
+    def __init__(self, config, loop_kv=False):
+        super().__init__(config)
+        self.loop_kv = loop_kv
+        width, kv_width = config.hidden_size, config.num_kv_heads * config.head_dim
+        self.k_loc_proj = nn.Linear(width, kv_width, bias=False)
+        self.v_loc_proj = nn.Linear(width, kv_width, bias=False)
+        self.k_loc_norm = RMSNorm(config.head_dim, config.norm_eps) if config.qk_norm else nn.Identity()
+        if loop_kv:
+            self.k_mem_proj = nn.Linear(width, kv_width, bias=False)
+            self.v_mem_proj = nn.Linear(width, kv_width, bias=False)
+            self.k_mem_norm = (RMSNorm(config.head_dim, config.norm_eps)
+                               if config.qk_norm else nn.Identity())
+
+    def project_local_kv(self, layer_input, positions):
+        k = self.k_loc_norm(self._heads(self.k_loc_proj(layer_input)))
+        v = self._heads(self.v_loc_proj(layer_input))
         return _rope(k, positions, self.config.rope_theta), v
 
-    def output(self, q, kv, positions, *, strict=False, depth=(), aligned=False):
-        if (aligned and depth and self.config.mola_backend == "auto" and _mola_triton is not None
-                and _mola_triton.can_use_flash_mola(q, *kv)):
-            depth_k, depth_v = (torch.stack(slots, dim=2) for slots in zip(*depth))
-            out = _mola_triton.flash_mola(q, *kv, depth_k, depth_v, strict=strict)
-        else:
-            out = _joint_attention(q, kv, positions, strict=strict, depth=depth)
-        return self.o_proj(out.flatten(2))
+    def project_memory_kv(self, loop_output, positions):
+        k = self.k_mem_norm(self._heads(self.k_mem_proj(loop_output)))
+        v = self._heads(self.v_mem_proj(loop_output))
+        return _rope(k, positions, self.config.rope_theta), v
+
+
+class MoLTCrossAttention(_MoLTAttention):
+    """Causal cross-attention with per-layer Decoder KV from z^r (Eq. 6)."""
+    def __init__(self, config):
+        super().__init__(config)
+        width, kv_width = config.hidden_size, config.num_kv_heads * config.head_dim
+        self.k_enc_proj = nn.Linear(width, kv_width, bias=False)
+        self.v_enc_proj = nn.Linear(width, kv_width, bias=False)
+        self.k_enc_norm = RMSNorm(config.head_dim, config.norm_eps) if config.qk_norm else nn.Identity()
+
+    def project_decoder_kv(self, loop_output, positions):
+        k = self.k_enc_norm(self._heads(self.k_enc_proj(loop_output)))
+        v = self._heads(self.v_enc_proj(loop_output))
+        return _rope(k, positions, self.config.rope_theta), v
 
 
 class MoLTBlock(nn.Module):
@@ -256,8 +280,8 @@ class MoLTBlock(nn.Module):
         super().__init__()
         self.attn = attention
         self.attn_norm = RMSNorm(config.hidden_size, config.norm_eps)
-        self.mlp_norm = RMSNorm(config.hidden_size, config.norm_eps)
-        self.mlp = SwiGLU(config)
+        self.ffn_norm = RMSNorm(config.hidden_size, config.norm_eps)
+        self.ffn = SwiGLUFFN(config)
         self.post_norm = config.norm_placement == "post"
 
     def attention_input(self, x):
@@ -266,72 +290,80 @@ class MoLTBlock(nn.Module):
     def finish(self, x, attention_output):
         if self.post_norm:
             x = self.attn_norm(x + attention_output)
-            return self.mlp_norm(x + self.mlp(x))
+            return self.ffn_norm(x + self.ffn(x))
         x = x + attention_output
-        return x + self.mlp(self.mlp_norm(x))
+        return x + self.ffn(self.ffn_norm(x))
 
 
 class MoLTEncoder(nn.Module):
-    """Every loop starts from embeddings and an empty local depth bank."""
+    """Every loop starts from embeddings and an empty current-loop Local KV list."""
     def __init__(self, config):
         super().__init__()
         self.config = config
         self.layers = nn.ModuleList([
-            MoLTBlock(config, MoLA(config, i in config.feedback_ids))
+            MoLTBlock(config, MoLA(config, i in config.loop_kv_ids))
             for i in range(config.num_encoder_layers)
         ])
         self.embedding_norm = (RMSNorm(config.hidden_size, config.norm_eps, affine=False)
                                if config.norm_placement == "post" else nn.Identity())
-        self.boundary_norm = RMSNorm(config.hidden_size, config.norm_eps)
+        self.loop_output_norm = RMSNorm(config.hidden_size, config.norm_eps)
 
-    def forward(self, embeddings, positions, memory=None, cache=None, *, aligned=False):
-        x, bank = self.embedding_norm(embeddings), []
+    def forward(self, embeddings, positions, prev_loop_output=None, sequence_kv=None, *,
+                aligned=False, first_loop=False):
+        x, current_local_kv = self.embedding_norm(embeddings), []
         for i, block in enumerate(self.layers):
             attn = block.attn
             attn_input = block.attention_input(x)
-            q, own = attn.query(attn_input, positions), attn.project_kv(attn_input, positions)
-            if cache is not None:
-                if attn.feedback:
-                    # An empty recurrent prefix is not the first unrolled loop.
-                    sequence = cache[i] if cache[i] is not None else tuple(a[:, :0] for a in own)
+            q = attn.query(attn_input, positions)
+            own_kv = attn.project_local_kv(attn_input, positions)
+            if sequence_kv is not None:
+                if attn.loop_kv and not first_loop:
+                    # An empty MoL prefix has no Memory KV; only loop 1 uses Local KV.
+                    sequence = (sequence_kv[i] if sequence_kv[i] is not None else
+                                tuple(a[:, :0] for a in own_kv))
                 else:
-                    sequence = cache[i] = _append_kv(cache[i], own)
-            elif attn.feedback and memory is not None:
-                sequence = attn.project_memory(memory, positions)
+                    sequence = sequence_kv[i] = _append_kv(sequence_kv[i], own_kv)
+            elif attn.loop_kv and prev_loop_output is not None:
+                sequence = attn.project_memory_kv(prev_loop_output, positions)
             else:
-                sequence = own
-            depth = []
-            if i in self.config.reader_ids:
+                sequence = own_kv
+            depth_kv = []
+            if i in self.config.mola_ids:
                 if self.config.depth_sources == "first":
-                    depth = [bank[0] if bank else own]
+                    depth_kv = ([current_local_kv[0]] if current_local_kv else
+                                [own_kv] if attn.loop_kv else [])
                 else:
                     # Inclusive ordinary attention already contains its own diagonal.
-                    depth = bank + [own] if attn.feedback else list(bank)
+                    depth_kv = (current_local_kv + [own_kv] if attn.loop_kv else
+                                list(current_local_kv))
             x = block.finish(x, attn.output(q, sequence, positions,
-                                           strict=attn.feedback, depth=depth,
-                                           aligned=aligned and cache is None))
-            bank.append(own)  # Always local input KV, never memory KV or block output.
-        return x, self.boundary_norm(x)
+                                           strict=attn.loop_kv, depth_kv=depth_kv,
+                                           aligned=aligned))
+            current_local_kv.append(own_kv)  # Eq. (3), from the layer input X^{r,l}.
+        return x, self.loop_output_norm(x)
 
 
 class MoLTDecoder(nn.Module):
-    """Cross-only decoder; a shared encoder source, separate projected KV per layer."""
+    """Cross-only decoder initialized from X^{r,L_E}, with Decoder KV from z^r."""
     def __init__(self, config):
         super().__init__()
         self.layers = nn.ModuleList([
-            MoLTBlock(config, MoLA(config)) for _ in range(config.num_decoder_layers)
+            MoLTBlock(config, MoLTCrossAttention(config)) for _ in range(config.num_decoder_layers)
         ])
 
-    def forward(self, residual, source, positions, cache=None, last_token_only=False):
+    def forward(self, residual, loop_output, positions, decoder_kv=None, last_token_only=False,
+                project_only=False):
         x = residual[:, -1:] if last_token_only else residual
         query_positions = positions[-1:] if last_token_only else positions
         for i, block in enumerate(self.layers):
-            kv = block.attn.project_kv(source, positions)
-            if cache is not None:
-                kv = cache[i] = _append_kv(cache[i], kv)
-            q = block.attn.query(block.attention_input(x), query_positions)
-            x = block.finish(x, block.attn.output(q, kv, query_positions))
-        return x
+            kv = block.attn.project_decoder_kv(loop_output, positions)
+            if decoder_kv is not None:
+                kv = decoder_kv[i] = _append_kv(decoder_kv[i], kv)
+            # Decoder output does not feed the encoder or subsequent Decoder KV.
+            if not project_only:
+                q = block.attn.query(block.attention_input(x), query_positions)
+                x = block.finish(x, block.attn.output(q, kv, query_positions))
+        return None if project_only else x
 
 
 @dataclass
@@ -339,6 +371,52 @@ class UMoLTOutput:
     logits: torch.Tensor
     loss: Optional[torch.Tensor]
     loop_losses: List[torch.Tensor]
+
+
+@torch.no_grad()
+def _generate(model, idx, max_new_tokens, temperature, top_k, schedule, num_loops):
+    """The three decoding schedules in Section 3.5."""
+    model._check_input(idx)
+    if schedule not in ("fixed_loop", "mol", "mol_hybrid"):
+        raise ValueError("schedule must be fixed_loop, mol or mol_hybrid")
+    if (type(max_new_tokens) is not int or max_new_tokens < 0 or
+            idx.shape[1] + max_new_tokens > model.config.block_size):
+        raise ValueError("max_new_tokens must be nonnegative and fit within block_size")
+    if not math.isfinite(temperature) or temperature < 0:
+        raise ValueError("temperature must be finite and nonnegative")
+    if top_k is not None and (type(top_k) is not int or top_k < 1):
+        raise ValueError("top_k must be a positive integer")
+    if max_new_tokens == 0:
+        return idx
+    was_training = model.training
+    model.eval()
+    try:
+        if schedule == "fixed_loop":
+            state = model.new_fixed_loop_state(num_loops)
+            logits, state = model.fixed_loop_step(idx, state, last_token_only=True)
+        elif schedule == "mol":
+            logits, state = model.forward_mol(idx, last_token_only=True)
+        else:
+            logits, state = model.prefill_mol_hybrid(idx, num_loops)
+        for step in range(max_new_tokens):
+            scores = logits[:, -1]
+            if temperature == 0:
+                token = scores.argmax(dim=-1, keepdim=True)
+            else:
+                scores = scores / temperature
+                if top_k is not None:
+                    cutoff = scores.topk(min(top_k, scores.shape[-1])).values[:, -1:]
+                    scores = scores.masked_fill(scores < cutoff, -torch.inf)
+                token = torch.multinomial(scores.softmax(dim=-1), 1)
+            idx = torch.cat((idx, token), dim=1)
+            if step + 1 < max_new_tokens:
+                if schedule == "fixed_loop":
+                    logits, state = model.fixed_loop_step(token, state, last_token_only=True)
+                else:
+                    logits, state = model.mol_step(token, state)
+        return idx
+    finally:
+        model.train(was_training)
 
 
 class UMoLT(nn.Module):
@@ -349,7 +427,7 @@ class UMoLT(nn.Module):
         self.embed_tokens = nn.Embedding(config.vocab_size, config.hidden_size)
         self.encoder = MoLTEncoder(config)
         self.decoder = MoLTDecoder(config)
-        self.output_norm = RMSNorm(config.hidden_size, config.norm_eps)
+        self.prediction_norm = RMSNorm(config.hidden_size, config.norm_eps)
         self.lm_head = nn.Linear(config.hidden_size, config.vocab_size, bias=False)
         self.apply(self._init_weights)
         if config.tie_word_embeddings:
@@ -368,8 +446,8 @@ class UMoLT(nn.Module):
         if start + input_ids.shape[1] > self.config.block_size:
             raise ValueError("input exceeds block_size; start a new sequence/cache")
 
-    def forward_unrolled(self, input_ids, targets=None, num_loops=None, last_token_only=False):
-        """Fixed-N parallel unrolling. Eval loss is final-loop CE; train loss is weighted CE."""
+    def forward_fixed_loop(self, input_ids, targets=None, num_loops=None, last_token_only=False):
+        """N parallel loops; training uses the multi-loop objective in Eq. (8)."""
         self._check_input(input_ids)
         cfg = self.config
         loops = num_loops if num_loops is not None else (
@@ -383,19 +461,20 @@ class UMoLT(nn.Module):
                 raise ValueError("training num_loops must match loop_loss_weights")
         embeddings = self.embed_tokens(input_ids)
         positions = torch.arange(input_ids.shape[1], device=input_ids.device)
-        memory, losses, logits = None, [], None
+        prev_loop_output, losses, logits = None, [], None
         for r in range(loops):
-            residual, source = self.encoder(embeddings, positions, memory=memory, aligned=True)
+            residual, loop_output = self.encoder(
+                embeddings, positions, prev_loop_output=prev_loop_output, aligned=True)
             # Decoder output never enters Loop KV, so unsupervised intermediate decoders can be skipped.
             if targets is not None or r == loops - 1:
-                hidden = self.decoder(residual, source, positions, last_token_only=last_token_only)
-                logits = self.lm_head(self.output_norm(hidden)).float()
+                hidden = self.decoder(residual, loop_output, positions, last_token_only=last_token_only)
+                logits = self.lm_head(self.prediction_norm(hidden)).float()
                 if targets is not None:
                     # BlaGPT provides x[t+1] at targets[t]; do not shift a second time.
                     token_losses = F.cross_entropy(logits.flatten(0, 1), targets.reshape(-1),
                                                    ignore_index=-1, reduction="sum")
                     losses.append(token_losses / (targets != -1).sum().clamp_min(1))
-            memory = source.detach() if cfg.detach_loop_memory else source
+            prev_loop_output = (loop_output.detach() if cfg.detach_loop_feedback else loop_output)
         loss = None
         if losses:
             loss = (sum(w * ce for w, ce in zip(cfg.loop_loss_weights, losses)) /
@@ -404,82 +483,100 @@ class UMoLT(nn.Module):
 
     def forward(self, idx, targets=None):
         """BlaGPT contract: (logits, scalar_loss); no-target logits are [B, 1, vocab]."""
-        out = self.forward_unrolled(idx, targets, last_token_only=targets is None)
+        out = self.forward_fixed_loop(idx, targets, last_token_only=targets is None)
         return out.logits, out.loss
 
-    def new_recurrent_state(self):
-        return {"position": 0, "encoder": [None] * len(self.encoder.layers),
-                "decoder": [None] * len(self.decoder.layers)}
+    def new_fixed_loop_state(self, num_loops=None):
+        loops = self.config.num_eval_loops if num_loops is None else num_loops
+        if type(loops) is not int or loops < 1:
+            raise ValueError("num_loops must be a positive integer")
+        return {"position": 0, "num_loops": loops,
+                "encoder_kv": [[None] * len(self.encoder.layers) for _ in range(loops)],
+                "decoder_kv": [None] * len(self.decoder.layers)}
+
+    def _fixed_loop_encoder(self, input_ids, state):
+        self._check_input(input_ids, state["position"])
+        positions = torch.arange(state["position"], state["position"] + input_ids.shape[1],
+                                 device=input_ids.device)
+        embeddings, loop_output = self.embed_tokens(input_ids), None
+        for r, sequence_kv in enumerate(state["encoder_kv"]):
+            if r > 0:
+                for i in self.config.loop_kv_ids:
+                    kv = self.encoder.layers[i].attn.project_memory_kv(loop_output, positions)
+                    sequence_kv[i] = _append_kv(sequence_kv[i], kv)
+            residual, loop_output = self.encoder(
+                embeddings, positions, sequence_kv=sequence_kv, first_loop=r == 0,
+                aligned=state["position"] == 0)
+        return residual, loop_output, positions
 
     @torch.no_grad()
-    def recurrent_step(self, input_ids, state=None):
-        """One token, one encoder/decoder traversal; mutates and returns the request's state.
+    def fixed_loop_step(self, input_ids, state=None, last_token_only=False):
+        """Fixed-loop cached prefill/continuation; matches forward_fixed_loop at N."""
+        if state is None:
+            state = self.new_fixed_loop_state()
+        residual, loop_output, positions = self._fixed_loop_encoder(input_ids, state)
+        hidden = self.decoder(residual, loop_output, positions, decoder_kv=state["decoder_kv"],
+                              last_token_only=last_token_only)
+        state["position"] += input_ids.shape[1]
+        return self.lm_head(self.prediction_norm(hidden)).float(), state
 
-        This evaluates the token-ordered stabilized recurrence, not a fixed-N unroll.
-        Encoder memory is published only after the whole current encoder has finished.
+    @torch.no_grad()
+    def prefill_mol_hybrid(self, input_ids, num_loops=None):
+        """MoL-Hybrid-N: parallel prompt, initializing Memory KV from final z^N."""
+        state = self.new_fixed_loop_state(num_loops)
+        residual, loop_output, positions = self._fixed_loop_encoder(input_ids, state)
+        hidden = self.decoder(residual, loop_output, positions, decoder_kv=state["decoder_kv"],
+                              last_token_only=True)
+        mol_state = self.new_mol_state()
+        mol_state.update(position=input_ids.shape[1], encoder_kv=state["encoder_kv"][-1],
+                         decoder_kv=state["decoder_kv"])
+        for i in self.config.loop_kv_ids:
+            mol_state["encoder_kv"][i] = self.encoder.layers[i].attn.project_memory_kv(
+                loop_output, positions)
+        return self.lm_head(self.prediction_norm(hidden)).float(), mol_state
+
+    def new_mol_state(self):
+        return {"position": 0, "encoder_kv": [None] * len(self.encoder.layers),
+                "decoder_kv": [None] * len(self.decoder.layers)}
+
+    @torch.no_grad()
+    def mol_step(self, input_ids, state=None, emit_logits=True):
+        """One token; publish all KV and optionally compute its prediction.
+
+        MoL decoding publishes Memory KV only after the current encoder has finished.
         """
         if state is None:
-            state = self.new_recurrent_state()
+            state = self.new_mol_state()
         self._check_input(input_ids, state["position"])
         if input_ids.shape[1] != 1:
-            raise ValueError("recurrent_step accepts one token; use forward_recurrent for a prefix")
+            raise ValueError("mol_step accepts one token; use forward_mol for a prefix")
         pos = torch.arange(state["position"], state["position"] + 1, device=input_ids.device)
-        residual, source = self.encoder(self.embed_tokens(input_ids), pos, cache=state["encoder"])
-        for i in self.config.feedback_ids:
-            kv = self.encoder.layers[i].attn.project_memory(source, pos)
-            state["encoder"][i] = _append_kv(state["encoder"][i], kv)
-        hidden = self.decoder(residual, source, pos, cache=state["decoder"])
+        residual, loop_output = self.encoder(
+            self.embed_tokens(input_ids), pos, sequence_kv=state["encoder_kv"])
+        for i in self.config.loop_kv_ids:
+            kv = self.encoder.layers[i].attn.project_memory_kv(loop_output, pos)
+            state["encoder_kv"][i] = _append_kv(state["encoder_kv"][i], kv)
+        hidden = self.decoder(residual, loop_output, pos, decoder_kv=state["decoder_kv"],
+                              project_only=not emit_logits)
         state["position"] += 1
-        return self.lm_head(self.output_norm(hidden)).float(), state
+        return self.lm_head(self.prediction_norm(hidden)).float() if emit_logits else None, state
 
     @torch.no_grad()
-    def forward_recurrent(self, input_ids, state=None):
-        """Process a prefix in token order, retaining per-layer projected KV."""
+    def forward_mol(self, input_ids, state=None, last_token_only=False):
+        """Extend MoL KV in token order; optionally emit only the final prediction."""
         self._check_input(input_ids, 0 if state is None else state["position"])
         logits = []
-        for token in input_ids.split(1, dim=1):
-            output, state = self.recurrent_step(token, state)
-            logits.append(output)
+        for i, token in enumerate(input_ids.split(1, dim=1)):
+            output, state = self.mol_step(
+                token, state, emit_logits=not last_token_only or i == input_ids.shape[1] - 1)
+            if output is not None:
+                logits.append(output)
         return torch.cat(logits, dim=1), state
 
-    @torch.no_grad()
-    def generate(self, idx, max_new_tokens, temperature=1.0, top_k=None, schedule="unrolled"):
-        """Generate with fixed-N prefix recomputation or cached token-ordered recurrence."""
-        self._check_input(idx)
-        if schedule not in ("unrolled", "recurrent"):
-            raise ValueError("schedule must be unrolled or recurrent")
-        if (type(max_new_tokens) is not int or max_new_tokens < 0 or
-                idx.shape[1] + max_new_tokens > self.config.block_size):
-            raise ValueError("max_new_tokens must be nonnegative and fit within block_size")
-        if not math.isfinite(temperature) or temperature < 0:
-            raise ValueError("temperature must be finite and nonnegative")
-        if top_k is not None and (type(top_k) is not int or top_k < 1):
-            raise ValueError("top_k must be a positive integer")
-        if max_new_tokens == 0:
-            return idx
-        was_training = self.training
-        self.eval()
-        try:
-            if schedule == "recurrent":
-                logits, state = self.forward_recurrent(idx)
-            for step in range(max_new_tokens):
-                if schedule == "unrolled":
-                    logits, _ = self(idx)
-                scores = logits[:, -1]
-                if temperature == 0:
-                    token = scores.argmax(dim=-1, keepdim=True)
-                else:
-                    scores = scores / temperature
-                    if top_k is not None:
-                        cutoff = scores.topk(min(top_k, scores.shape[-1])).values[:, -1:]
-                        scores = scores.masked_fill(scores < cutoff, -torch.inf)
-                    token = torch.multinomial(scores.softmax(dim=-1), 1)
-                idx = torch.cat((idx, token), dim=1)
-                if schedule == "recurrent" and step + 1 < max_new_tokens:
-                    logits, state = self.recurrent_step(token, state)
-            return idx
-        finally:
-            self.train(was_training)
+    def generate(self, idx, max_new_tokens, temperature=1.0, top_k=None, schedule="fixed_loop",
+                 num_loops=None):
+        """Generate with Fixed-loop, MoL or MoL-Hybrid decoding (Section 3.5)."""
+        return _generate(self, idx, max_new_tokens, temperature, top_k, schedule, num_loops)
 
 
 @register_model

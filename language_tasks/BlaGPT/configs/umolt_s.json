@@ -15,7 +15,7 @@
   "norm_placement": "pre",
   "num_loops": 2,
   "num_eval_loops": 2,
-  "detach_loop_memory": false,
+  "detach_loop_feedback": false,
   "loop_loss_weights": [1.0, 1.0],
   "loop_kv_layers": [0, 2, 4],
   "mola_layers": [0, 2, 4],

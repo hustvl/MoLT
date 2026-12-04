@@ -8,7 +8,7 @@
 
 (<sup>&dagger;</sup>) project lead, (<sup>#</sup>) corresponding author.
 
-Paper (<a href="Mixture-of-Loops%20Transformer.pdf">PDF</a>), Code (<a href="language_tasks/BlaGPT/README_UMOLT.md">U-MoLT on BlaGPT</a>)
+Paper (<a href="Mixture-of-Loops%20Transformer.pdf">PDF</a>), Code (<a href="language_tasks/BlaGPT/README_UMOLT.md">U-MoLT</a>, <a href="language_tasks/BlaGPT/README_MOLT.md">MoLT-R / MoLT-KV / MoL-Hybrid</a>)
 
 </div>
 
@@ -23,7 +23,7 @@ Paper (<a href="Mixture-of-Loops%20Transformer.pdf">PDF</a>), Code (<a href="lan
 - [x] Release *Mixture-of-Loops Transformer (MoLT)* paper ([PDF](Mixture-of-Loops%20Transformer.pdf)).
 - [x] Release minimal [U-MoLT implementation on BlaGPT](language_tasks/BlaGPT/bla_gpt/u_molt.py) and paper Table 2 (26) config ([`umolt_s.json`](language_tasks/BlaGPT/configs/umolt_s.json)).
 - [x] Release fused [MoLA Triton kernel](libs/mola_triton/__init__.py) and [corresponding unit tests](language_tasks/BlaGPT/tests/test_mola_triton.py).
-- [ ] Release MoLT-R, MoLT-KV, and MoL-Hybrid decoding implementations.
+- [x] Release [MoLT-R, MoLT-KV, and MoL-Hybrid decoding implementations](language_tasks/BlaGPT/README_MOLT.md).
 - [ ] Release full large-scale pretraining recipes (700M / 1.5B dense and 3B MoE) and Qwen3.5-0.8B-Base continued pretraining code.
 - [ ] Release arXiv preprint.
 
@@ -129,7 +129,8 @@ With only **+1.50%** additional parameters, U-MoLT-700M achieves a **1.5×** inp
 
 ## Installation
 
-The current release provides a minimal, self-contained **U-MoLT** implementation ported onto [BlaGPT](language_tasks/BlaGPT) with zero modifications to upstream BlaGPT files.
+The current release provides minimal **U-MoLT**, **MoLT-R** and **MoLT-KV** implementations on [BlaGPT](language_tasks/BlaGPT),
+including **Fixed-loop**, **MoL** and **MoL-Hybrid** decoding, with zero modifications to upstream BlaGPT files.
 
 Requirements for `u_molt.py` and BlaGPT's binary-shard training entry point:
 
@@ -146,7 +147,7 @@ python -m pip install -r requirements-umolt.txt
 
 ## Quick Start
 
-### Direct PyTorch Usage (Unrolled & Recurrent Inference)
+### Direct PyTorch Usage (Fixed-loop, MoL and MoL-Hybrid)
 
 Run from `language_tasks/BlaGPT`:
 
@@ -167,15 +168,42 @@ loss.backward()
 
 model.eval()
 with torch.no_grad():
-    # Fixed two-loop unrolling (parallel over the full prefix)
-    full = model.forward_unrolled(inputs, num_loops=2)
-    generated = model.generate(inputs[:1], 8, temperature=0, schedule="unrolled")
+    # Fixed-loop computation (parallel over the full prefix)
+    full = model.forward_fixed_loop(inputs, num_loops=2)
+    generated = model.generate(inputs[:1], 8, temperature=0, schedule="fixed_loop")
 
-    # Token-ordered recurrence (single encoder + decoder traversal per token)
-    recurrent_logits, state = model.forward_recurrent(inputs)
+    # MoL decoding (single encoder + decoder traversal per token)
+    mol_logits, state = model.forward_mol(inputs)
     next_token = torch.randint(0, config.vocab_size, (2, 1))
-    next_logits, state = model.recurrent_step(next_token, state)
+    next_logits, state = model.mol_step(next_token, state)
+
+    # Parallel two-loop prompt, then single-traversal MoL-Hybrid decoding.
+    prompt_logits, state = model.prefill_mol_hybrid(inputs, num_loops=2)
+    next_logits, state = model.mol_step(next_token, state)
+    hybrid_tokens = model.generate(
+        inputs[:1], 8, temperature=0, schedule="mol_hybrid", num_loops=2)
 ```
+
+### MoLT-R and MoLT-KV
+
+Both plain-stack models reuse U-MoLT's attention blocks and use `MoLTConfig(num_layers=...)`:
+
+```python
+from bla_gpt.molt import MoLTConfig, MoLTR, MoLTKV
+
+config = MoLTConfig(
+    vocab_size=128, hidden_size=64, num_heads=4, num_kv_heads=2,
+    num_layers=4, intermediate_size=128, block_size=64,
+)
+residual_model = MoLTR(config)
+kv_model = MoLTKV(config)
+residual_tokens = residual_model.generate(inputs[:1], 8, temperature=0, schedule="fixed_loop")
+kv_tokens = kv_model.generate(inputs[:1], 8, temperature=0, schedule="mol_hybrid", num_loops=2)
+```
+
+BlaGPT registration names are `molt_r` and `molt_kv`. See the [implementation guide](language_tasks/BlaGPT/README_MOLT.md)
+for paper terminology, residual/KV semantics and decoding APIs. MoLT-R supports Fixed-loop decoding;
+MoLT-KV and U-MoLT also support MoL and MoL-Hybrid schedules.
 
 ### Training U-MoLT on [BlaGPT](language_tasks/BlaGPT)
 
@@ -189,13 +217,13 @@ torchrun --standalone --nproc_per_node=1 bla_gpt/train.py \
   --run_name umolt_s
 ```
 
-[`configs/umolt_s.json`](language_tasks/BlaGPT/configs/umolt_s.json) reproduces paper **Table 2, method (26)**: S-size U-MoLT (6+6 layers, 768 hidden, 12/3 GQA, sparse Loop KV & MoLA at layers `[0, 2, 4]`, full current-loop cross-layer depth history, `detach_loop_memory=false`, 1:1 loop loss weights) trained on 3B tokens (`5,722` iterations, `batch_size=512`, Muon `lr=1e-3`, `seed=11`). Adjust `--nproc_per_node` (e.g. `8`) for multi-GPU training.
+[`configs/umolt_s.json`](language_tasks/BlaGPT/configs/umolt_s.json) reproduces paper **Table 2, method (26)**: S-size U-MoLT (6+6 layers, 768 hidden, 12/3 GQA, sparse Loop KV & MoLA at layers `[0, 2, 4]`, full current-loop cross-layer depth history, `detach_loop_feedback=false`, 1:1 loop loss weights) trained on 3B tokens (`5,722` iterations, `batch_size=512`, Muon `lr=1e-3`, `seed=11`). Adjust `--nproc_per_node` (e.g. `8`) for multi-GPU training.
 
-### Testing the Fused MoLA Triton Kernel
+### Testing Models, Decoding and the Fused MoLA Triton Kernel
 
 ```sh
 cd language_tasks/BlaGPT
-python -m pytest tests/test_mola_triton.py
+python -m pytest tests/test_molt_decoding.py tests/test_mola_triton.py
 ```
 
 > **Note:** `mola_backend="auto"` (default) uses PyTorch FlashAttention + Triton ([`libs/mola_triton`](libs/mola_triton/__init__.py)) on supported NVIDIA GPUs (sm80+, BF16/FP16) for parallel encoder passes, and falls back to eager PyTorch on CPU, FP32, or token-ordered cached inference. See [`language_tasks/BlaGPT/README_UMOLT.md`](language_tasks/BlaGPT/README_UMOLT.md) for full implementation notes, API semantics, and multi-GPU constraints.
@@ -212,13 +240,16 @@ MoLT/
 └── language_tasks/
     └── BlaGPT/
         ├── README_UMOLT.md                 # Detailed U-MoLT implementation & usage guide
+        ├── README_MOLT.md                  # Plain models, caching and MoL-Hybrid guide
         ├── UMOLT_UPSTREAM.json             # Pinned upstream BlaGPT commit metadata
         ├── requirements-umolt.txt          # Minimal U-MoLT dependencies
         ├── bla_gpt/
-        │   └── u_molt.py                   # Self-contained U-MoLT model & BlaGPT registration
+        │   ├── u_molt.py                   # U-MoLT and shared attention / sampling
+        │   └── molt.py                     # MoLT-R / MoLT-KV models & BlaGPT registration
         ├── configs/
         │   └── umolt_s.json                # Paper Table 2 (26): 6+6 U-MoLT-S, sparse [0, 2, 4], Muon 3B
         └── tests/
+            ├── test_molt_decoding.py       # Dense reference, cached and Hybrid decoding tests
             └── test_mola_triton.py         # CUDA unit tests for fused MoLA forward/backward & dispatch
 ```
 
