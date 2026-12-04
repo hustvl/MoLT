@@ -127,10 +127,13 @@ python -m pytest tests/test_molt_decoding.py tests/test_mola_triton.py
 Tests compare full-network predictions against independent dense matrix calculations,
 cached chunks against full prefixes, MoL and MoL-Hybrid against cache-free references,
 final-loop Memory KV and Decoder KV projections, causal visibility, cross-loop gradients, and greedy generation.
-CUDA tests cover the existing fused MoLA forward/backward and dispatch.
+CUDA tests cover fused MoLA forward/backward, cached attention, grouped Memory KV,
+parameter-cache invalidation, concurrent CUDA streams, and default dispatch.
 With `mola_backend="auto"`, initial cached Fixed-loop/MoL-Hybrid prefill uses the same
-FlashAttention/Triton MoLA path as full forward when supported. Cached continuation keeps
-the existing attention path because its query positions are offset from the sequence KV.
+FlashAttention/Triton MoLA path as full forward when supported. Evaluation without gradients
+also uses dedicated single-token cached attention, including offset query positions,
+and grouped Memory KV projection with fused Memory K RMSNorm/RoPE. These optimizations
+are enabled by default in generation; CPU, FP32, and unsupported inputs fall back to eager.
 Fused and eager attention use different BF16/FP16 rounding, so their logits need not be
 bitwise identical.
 Local checkpoint-validation reports under `reports/decoding_*/` are excluded from version control.

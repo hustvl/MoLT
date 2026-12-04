@@ -226,7 +226,7 @@ cd language_tasks/BlaGPT
 python -m pytest tests/test_molt_decoding.py tests/test_mola_triton.py
 ```
 
-> **Note:** `mola_backend="auto"` (default) uses PyTorch FlashAttention + Triton ([`libs/mola_triton`](libs/mola_triton/__init__.py)) on supported NVIDIA GPUs (sm80+, BF16/FP16) for parallel encoder passes, and falls back to eager PyTorch on CPU, FP32, or token-ordered cached inference. See [`language_tasks/BlaGPT/README_UMOLT.md`](language_tasks/BlaGPT/README_UMOLT.md) for full implementation notes, API semantics, and multi-GPU constraints.
+> **Note:** `mola_backend="auto"` (default) uses PyTorch FlashAttention + Triton ([`libs/mola_triton`](libs/mola_triton/__init__.py)) on supported NVIDIA GPUs (sm80+, BF16/FP16). It also enables single-token cached joint attention, grouped Memory KV projection, and fused Memory K RMSNorm/RoPE during evaluation without gradients. CPU, FP32, and unsupported shapes use eager PyTorch. See [`language_tasks/BlaGPT/README_UMOLT.md`](language_tasks/BlaGPT/README_UMOLT.md) for full implementation notes, API semantics, and multi-GPU constraints.
 
 ## Repository Structure
 
@@ -236,7 +236,8 @@ MoLT/
 ├── assets/                                 # Figures for README
 ├── libs/
 │   └── mola_triton/
-│       └── __init__.py                     # Fused FlashAttention + Triton MoLA kernel
+│       ├── __init__.py                     # Fused FlashAttention + Triton MoLA kernel
+│       └── decoding.py                     # Cached attention and Memory KV inference kernels
 └── language_tasks/
     └── BlaGPT/
         ├── README_UMOLT.md                 # Detailed U-MoLT implementation & usage guide

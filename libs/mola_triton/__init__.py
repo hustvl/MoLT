@@ -1,13 +1,15 @@
-"""MoLA for aligned sequence K/V and per-token depth slots.
+"""MoLA for aligned prefill and single-token cached decoding.
 
 PyTorch FlashAttention handles the sequence. Triton merges the depth slots
 into the same softmax and adds their gradients to the FlashAttention backward.
-Ported from BlaGPT's measured FlashMoLA implementation.
+Inference kernels also read cached KV directly and group Memory KV projections.
 """
 
 import torch
 import triton
 import triton.language as tl
+
+from .decoding import can_use_cached_attention, cached_attention, grouped_memory_kv
 
 
 _FLASH_AVAILABLE = getattr(torch.backends.cuda, "is_flash_attention_available", lambda: False)()

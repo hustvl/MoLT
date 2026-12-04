@@ -166,6 +166,59 @@ def _append_kv(previous, current):
     return tuple(torch.cat((a, b), dim=1) for a, b in zip(previous, current))
 
 
+def _project_memory_kv(model, layers, ids, source, positions):
+    """Group single-token Memory KV readers without changing their parameters."""
+    readers = [layers[i].attn for i in ids]
+    cfg = model.config
+    if (not readers or model.training or torch.is_grad_enabled()
+            or cfg.mola_backend != "auto" or _mola_triton is None
+            or not source.is_cuda or torch.version.hip is not None
+            or source.dtype not in (torch.bfloat16, torch.float16)
+            or source.shape[1] != 1 or cfg.head_dim not in (8, 16, 32, 64, 128)
+            or positions.shape != (1,) or positions.device != source.device
+            or positions.dtype not in (torch.int32, torch.int64)
+            or torch.cuda.get_device_capability(source.device)[0] < 8):
+        return [attn.project_memory_kv(source, positions) for attn in readers]
+    params = []
+    for attn in readers:
+        norm = attn.k_mem_norm
+        if (attn.config.head_dim != cfg.head_dim or
+                attn.config.num_kv_heads != cfg.num_kv_heads or
+                attn.config.rope_theta != cfg.rope_theta or
+                type(norm) not in (RMSNorm, nn.Identity) or
+                isinstance(norm, RMSNorm) != cfg.qk_norm or
+                (cfg.qk_norm and (norm.eps != cfg.norm_eps or norm.weight is None)) or
+                type(attn.k_mem_proj) is not nn.Linear or
+                type(attn.v_mem_proj) is not nn.Linear or
+                attn.k_mem_proj.bias is not None or attn.v_mem_proj.bias is not None):
+            return [a.project_memory_kv(source, positions) for a in readers]
+        params.extend((attn.k_mem_proj.weight, attn.v_mem_proj.weight))
+        if cfg.qk_norm:
+            params.append(norm.weight)
+    if any(p.device != source.device or p.dtype != source.dtype for p in params):
+        return [attn.project_memory_kv(source, positions) for attn in readers]
+    try:
+        signature = (tuple((id(p), p.data_ptr(), p._version, p.shape, p.stride(),
+                            p.dtype, p.device) for p in params),
+                     cfg.head_dim, cfg.num_kv_heads, cfg.rope_theta, cfg.norm_eps, cfg.qk_norm,
+                     torch.cuda.current_stream(source.device).cuda_stream)
+    except RuntimeError:
+        # Parameters created in inference_mode have no version counter.
+        signature = None
+    saved = getattr(model, "_memory_kv_projection", None)
+    if signature is None or saved is None or saved[0] != signature:
+        weight = torch.cat([p.detach() for a in readers
+                            for p in (a.k_mem_proj.weight, a.v_mem_proj.weight)])
+        gain = torch.stack([a.k_mem_norm.weight.detach() for a in readers]) if cfg.qk_norm else None
+        inv_freq = cfg.rope_theta ** (
+            -torch.arange(0, cfg.head_dim, 2, device=source.device, dtype=torch.float32) / cfg.head_dim)
+        saved = (signature, weight, gain, inv_freq)
+        if signature is not None:
+            model._memory_kv_projection = saved
+    return _mola_triton.grouped_memory_kv(
+        source, positions, *saved[1:], heads=cfg.num_kv_heads, dim=cfg.head_dim, eps=cfg.norm_eps)
+
+
 def _joint_attention(q, sequence_kv, positions, *, strict=False, depth_kv=()):
     """One normalization for sequence and depth; fully masked rows return zero.
 
@@ -217,6 +270,7 @@ class _MoLTAttention(nn.Module):
         self.q_proj = nn.Linear(width, width, bias=False)
         self.o_proj = nn.Linear(width, width, bias=False)
         self.q_norm = RMSNorm(config.head_dim, config.norm_eps) if config.qk_norm else nn.Identity()
+        self._decode_workspace = {}
 
     def _heads(self, x):
         return x.reshape(x.shape[0], x.shape[1], -1, self.config.head_dim)
@@ -225,7 +279,12 @@ class _MoLTAttention(nn.Module):
         return _rope(self.q_norm(self._heads(self.q_proj(x))), positions, self.config.rope_theta)
 
     def output(self, q, sequence_kv, positions, *, strict=False, depth_kv=(), aligned=False):
-        if (aligned and depth_kv and self.config.mola_backend == "auto" and _mola_triton is not None
+        if (not self.training and self.config.mola_backend == "auto" and _mola_triton is not None
+                and _mola_triton.can_use_cached_attention(q, *sequence_kv, positions, depth_kv)):
+            out = _mola_triton.cached_attention(
+                q, *sequence_kv, positions, strict=strict, depth_kv=depth_kv,
+                workspace=self._decode_workspace)
+        elif (aligned and depth_kv and self.config.mola_backend == "auto" and _mola_triton is not None
                 and _mola_triton.can_use_flash_mola(q, *sequence_kv)):
             depth_k, depth_v = (torch.stack(slots, dim=2) for slots in zip(*depth_kv))
             out = _mola_triton.flash_mola(q, *sequence_kv, depth_k, depth_v, strict=strict)
@@ -501,8 +560,9 @@ class UMoLT(nn.Module):
         embeddings, loop_output = self.embed_tokens(input_ids), None
         for r, sequence_kv in enumerate(state["encoder_kv"]):
             if r > 0:
-                for i in self.config.loop_kv_ids:
-                    kv = self.encoder.layers[i].attn.project_memory_kv(loop_output, positions)
+                memory = _project_memory_kv(
+                    self, self.encoder.layers, self.config.loop_kv_ids, loop_output, positions)
+                for i, kv in zip(self.config.loop_kv_ids, memory):
                     sequence_kv[i] = _append_kv(sequence_kv[i], kv)
             residual, loop_output = self.encoder(
                 embeddings, positions, sequence_kv=sequence_kv, first_loop=r == 0,
@@ -530,9 +590,10 @@ class UMoLT(nn.Module):
         mol_state = self.new_mol_state()
         mol_state.update(position=input_ids.shape[1], encoder_kv=state["encoder_kv"][-1],
                          decoder_kv=state["decoder_kv"])
-        for i in self.config.loop_kv_ids:
-            mol_state["encoder_kv"][i] = self.encoder.layers[i].attn.project_memory_kv(
-                loop_output, positions)
+        memory = _project_memory_kv(
+            self, self.encoder.layers, self.config.loop_kv_ids, loop_output, positions)
+        for i, kv in zip(self.config.loop_kv_ids, memory):
+            mol_state["encoder_kv"][i] = kv
         return self.lm_head(self.prediction_norm(hidden)).float(), mol_state
 
     def new_mol_state(self):
@@ -553,8 +614,9 @@ class UMoLT(nn.Module):
         pos = torch.arange(state["position"], state["position"] + 1, device=input_ids.device)
         residual, loop_output = self.encoder(
             self.embed_tokens(input_ids), pos, sequence_kv=state["encoder_kv"])
-        for i in self.config.loop_kv_ids:
-            kv = self.encoder.layers[i].attn.project_memory_kv(loop_output, pos)
+        memory = _project_memory_kv(
+            self, self.encoder.layers, self.config.loop_kv_ids, loop_output, pos)
+        for i, kv in zip(self.config.loop_kv_ids, memory):
             state["encoder_kv"][i] = _append_kv(state["encoder_kv"][i], kv)
         hidden = self.decoder(residual, loop_output, pos, decoder_kv=state["decoder_kv"],
                               project_only=not emit_logits)

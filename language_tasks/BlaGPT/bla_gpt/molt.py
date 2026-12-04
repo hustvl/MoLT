@@ -14,10 +14,10 @@ from torch import nn
 from torch.nn import functional as F
 
 if __package__:
-    from .u_molt import MoLA, MoLTBlock, RMSNorm, _append_kv, _generate
+    from .u_molt import MoLA, MoLTBlock, RMSNorm, _append_kv, _generate, _project_memory_kv
     from .utils import register_model
 else:
-    from u_molt import MoLA, MoLTBlock, RMSNorm, _append_kv, _generate
+    from u_molt import MoLA, MoLTBlock, RMSNorm, _append_kv, _generate, _project_memory_kv
     from utils import register_model
 
 
@@ -228,8 +228,8 @@ class MoLT(nn.Module):
         x, loop_output, prev_local_kv = embeddings, None, ()
         for r, sequence_kv in enumerate(state["sequence_kv"]):
             if self._loop_kv and r > 0:
-                for i in self.loop_kv_ids:
-                    kv = self.layers[i].attn.project_memory_kv(loop_output, positions)
+                memory = _project_memory_kv(self, self.layers, self.loop_kv_ids, loop_output, positions)
+                for i, kv in zip(self.loop_kv_ids, memory):
                     sequence_kv[i] = _append_kv(sequence_kv[i], kv)
             loop_output, local_kv = self._stack(
                 x, positions, sequence_kv=sequence_kv, prev_local_kv=prev_local_kv,
@@ -275,8 +275,8 @@ class MoLTKV(MoLT):
         positions = torch.arange(state["position"], state["position"] + 1, device=input_ids.device)
         loop_output, _ = self._stack(self.embedding_norm(self.embed_tokens(input_ids)), positions,
                                      sequence_kv=state["sequence_kv"])
-        for i in self.loop_kv_ids:
-            kv = self.layers[i].attn.project_memory_kv(loop_output, positions)
+        memory = _project_memory_kv(self, self.layers, self.loop_kv_ids, loop_output, positions)
+        for i, kv in zip(self.loop_kv_ids, memory):
             state["sequence_kv"][i] = _append_kv(state["sequence_kv"][i], kv)
         state["position"] += 1
         return self.lm_head(loop_output).float() if emit_logits else None, state
@@ -300,8 +300,9 @@ class MoLTKV(MoLT):
         loop_output, positions = self._fixed_loop_stack(input_ids, state)
         mol_state = self.new_mol_state()
         mol_state.update(position=input_ids.shape[1], sequence_kv=state["sequence_kv"][-1])
-        for i in self.loop_kv_ids:
-            mol_state["sequence_kv"][i] = self.layers[i].attn.project_memory_kv(loop_output, positions)
+        memory = _project_memory_kv(self, self.layers, self.loop_kv_ids, loop_output, positions)
+        for i, kv in zip(self.loop_kv_ids, memory):
+            mol_state["sequence_kv"][i] = kv
         return self.lm_head(loop_output[:, -1:]).float(), mol_state
 
 
