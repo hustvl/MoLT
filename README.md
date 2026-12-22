@@ -8,7 +8,16 @@
 
 (<sup>&dagger;</sup>) project lead, (<sup>#</sup>) corresponding author.
 
-Paper (<a href="Mixture-of-Loops%20Transformer.pdf">PDF</a>), Code (<a href="language_tasks/BlaGPT/README_UMOLT.md">U-MoLT</a>, <a href="language_tasks/BlaGPT/README_MOLT.md">MoLT-R / MoLT-KV / MoL-Hybrid</a>)
+Paper (<a href="https://arxiv.org/abs/2611.34923">arXiv 2611.34923</a> &middot; <a href="Mixture-of-Loops%20Transformer.pdf">PDF</a>), Code (<a href="language_tasks/BlaGPT/README_UMOLT.md">U-MoLT</a>, <a href="language_tasks/BlaGPT/README_MOLT.md">MoLT-R / MoLT-KV / MoL-Hybrid</a>)
+
+Prior Work: <a href="https://github.com/hustvl/MoDA"><b>Mixture-of-Depths Attention (MoDA)</b></a> (<a href="https://arxiv.org/abs/2603.15619">arXiv 2603.15619</a> &middot; <a href="https://lh-zhu.github.io/The-Second-Half-of-Model-Architecture/">Blog</a>)
+
+<p>
+<a href="https://arxiv.org/abs/2611.34923"><img src="https://img.shields.io/badge/arXiv-MoLT_2611.34923-b31b1b.svg" alt="arXiv MoLT" /></a>
+<a href="https://arxiv.org/abs/2603.15619"><img src="https://img.shields.io/badge/Prior_Work-MoDA_2603.15619-b31b1b.svg" alt="arXiv MoDA" /></a>
+<a href="https://github.com/hustvl/MoDA"><img src="https://img.shields.io/badge/GitHub-MoDA-181717.svg?logo=github" alt="MoDA GitHub" /></a>
+<a href="https://github.com/hustvl"><img src="https://img.shields.io/badge/by-hustvl-green.svg" alt="by hustvl" /></a>
+</p>
 
 </div>
 
@@ -16,16 +25,17 @@ Paper (<a href="Mixture-of-Loops%20Transformer.pdf">PDF</a>), Code (<a href="lan
 
 ## News
 
-* **` Nov. 26th, 2026`:** We released the *Mixture-of-Loops Transformer (MoLT)* paper ([PDF](Mixture-of-Loops%20Transformer.pdf)) and the initial minimal **U-MoLT** implementation on [BlaGPT](language_tasks/BlaGPT/README_UMOLT.md).
+* **Prior Work:** Check out our preceding work **[Mixture-of-Depths Attention (MoDA)](https://github.com/hustvl/MoDA)** ([arXiv 2603.15619](https://arxiv.org/abs/2603.15619) &middot; [Blog: *The Second Half of Model Architecture*](https://lh-zhu.github.io/The-Second-Half-of-Model-Architecture/)), which introduces depth-axis KV attention and lays the foundation for MoLT's cross-depth and cross-loop KV reuse!
+* **` Dec. 4th, 2026`:** We released the **MoLT-R**, **MoLT-KV**, and **MoL-Hybrid** decoding implementations and optimized inference kernels ([guide](language_tasks/BlaGPT/README_MOLT.md)).
+* **` Nov. 26th, 2026`:** We released the *Mixture-of-Loops Transformer (MoLT)* paper ([arXiv](https://arxiv.org/abs/2611.34923) &middot; [PDF](Mixture-of-Loops%20Transformer.pdf)) and the initial minimal **U-MoLT** implementation on [BlaGPT](language_tasks/BlaGPT/README_UMOLT.md).
 
 ## TODO
 
-- [x] Release *Mixture-of-Loops Transformer (MoLT)* paper ([PDF](Mixture-of-Loops%20Transformer.pdf)).
+- [x] Release *Mixture-of-Loops Transformer (MoLT)* paper ([arXiv 2611.34923](https://arxiv.org/abs/2611.34923) &middot; [PDF](Mixture-of-Loops%20Transformer.pdf)).
 - [x] Release minimal [U-MoLT implementation on BlaGPT](language_tasks/BlaGPT/bla_gpt/u_molt.py) and paper Table 2 (26) config ([`umolt_s.json`](language_tasks/BlaGPT/configs/umolt_s.json)).
 - [x] Release fused [MoLA Triton kernel](libs/mola_triton/__init__.py) and [corresponding unit tests](language_tasks/BlaGPT/tests/test_mola_triton.py).
 - [x] Release [MoLT-R, MoLT-KV, and MoL-Hybrid decoding implementations](language_tasks/BlaGPT/README_MOLT.md).
 - [ ] Release full large-scale pretraining recipes (700M / 1.5B dense and 3B MoE) and Qwen3.5-0.8B-Base continued pretraining code.
-- [ ] Release arXiv preprint.
 
 <div align="center">
 <img src="assets/molt_intro_results.png" width="95%" />
@@ -256,17 +266,28 @@ MoLT/
 
 ## Acknowledgement :heart:
 
-This project builds on [BlaGPT](https://github.com/erogol/BlaGPT), [OLMo](https://github.com/allenai/OLMo), [Qwen3](https://github.com/QwenLM/Qwen3), and our prior work [Mixture-of-Depths Attention (MoDA)](https://github.com/hustvl/MoDA) ([paper](https://arxiv.org/abs/2603.15619)). Thanks for their wonderful works.
+MoLT directly builds upon our prior work **[Mixture-of-Depths Attention (MoDA)](https://github.com/hustvl/MoDA)** ([arXiv 2603.15619](https://arxiv.org/abs/2603.15619) &middot; [Blog](https://lh-zhu.github.io/The-Second-Half-of-Model-Architecture/)), extending depth-axis KV attention from single-pass depth scaling to cross-depth and cross-loop KV memory reuse via MoLA. If you are interested in scaling attention along depth, hardware-efficient MoDA Triton kernels, or our broader architectural perspective, please also check out the [MoDA repository](https://github.com/hustvl/MoDA)!
+
+This project also builds on [BlaGPT](https://github.com/erogol/BlaGPT), [OLMo](https://github.com/allenai/OLMo), and [Qwen3](https://github.com/QwenLM/Qwen3). Thanks for their wonderful works.
 
 ## Citation
 
-If you find MoLT useful in your research or applications, please consider giving us a star :star: and citing it with the following BibTeX entry.
+If you find MoLT or our related depth-attention work useful in your research or applications, please consider giving both [MoLT](https://github.com/hustvl/MoLT) and [MoDA](https://github.com/hustvl/MoDA) a star :star: and citing our related papers:
 
 ```bibtex
+% MoLT (Mixture-of-Loops Transformer)
 @article{zhu2026molt,
   title={Mixture-of-Loops Transformer},
   author={Zhu, Lianghui and Wang, Shijie and Wang, Xinggang and Bai, Jinze and Wang, Bo and Bai, Xiang},
   journal={arXiv preprint arXiv:2611.34923},
+  year={2026}
+}
+
+% MoDA (Prior Work: Mixture-of-Depths Attention)
+@article{zhu2026moda,
+  title={Mixture-of-Depths Attention},
+  author={Zhu, Lianghui and Fang, Yuxin and Liao, Bencheng and Wang, Shijie and Cheng, Tianheng and Huang, Zilong and Chen, Chen and Wei, Lai and Zeng, Yutao and Wang, Ya and Lin, Yi and Li, Yu and Wang, Xinggang},
+  journal={arXiv preprint arXiv:2603.15619},
   year={2026}
 }
 ```
