@@ -11,13 +11,12 @@ from typing import List, Optional
 import torch
 from coqpit import Coqpit
 from torch import nn
-from torch.nn import functional as F
 
 if __package__:
-    from .u_molt import MoLA, MoLTBlock, RMSNorm, _append_kv, _generate, _project_memory_kv
+    from .u_molt import MoLA, MoLTBlock, RMSNorm, _append_kv, _generate, _loop_prediction, _project_memory_kv
     from .utils import register_model
 else:
-    from u_molt import MoLA, MoLTBlock, RMSNorm, _append_kv, _generate, _project_memory_kv
+    from u_molt import MoLA, MoLTBlock, RMSNorm, _append_kv, _generate, _loop_prediction, _project_memory_kv
     from utils import register_model
 
 
@@ -39,6 +38,7 @@ class MoLTConfig(Coqpit):
     num_loops: int = 2
     num_eval_loops: int = 2
     detach_loop_feedback: bool = True
+    checkpoint_loop_loss: bool = False
     loop_loss_weights: List[float] = field(default_factory=lambda: [1.0, 2.0])
     # KV: None selects every Loop KV layer. R has no Memory KV projections.
     loop_kv_layers: Optional[List[int]] = None
@@ -191,11 +191,11 @@ class MoLT(nn.Module):
             loop_output, local_kv = self._stack(
                 x, positions, prev_loop_output=prev_loop_output, prev_local_kv=prev_local_kv)
             if targets is not None or r == loops - 1:
-                logits = self.lm_head(loop_output[:, -1:] if last_token_only else loop_output).float()
-                if targets is not None:
-                    ce = F.cross_entropy(logits.flatten(0, 1), targets.reshape(-1),
-                                         ignore_index=-1, reduction="sum")
-                    losses.append(ce / (targets != -1).sum().clamp_min(1))
+                logits, ce = _loop_prediction(
+                    self.lm_head, loop_output[:, -1:] if last_token_only else loop_output, targets,
+                    cfg.checkpoint_loop_loss and self.training and r < loops - 1)
+                if ce is not None:
+                    losses.append(ce)
             next_loop_output = (loop_output.detach() if cfg.detach_loop_feedback else loop_output)
             if self._loop_kv:
                 prev_loop_output = next_loop_output
