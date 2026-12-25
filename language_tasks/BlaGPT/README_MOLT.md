@@ -79,6 +79,15 @@ The registration names are `--model_name molt_r`, `--model_name molt_kv`, and `-
 Plain models use `num_layers`; U-MoLT uses `num_encoder_layers` and `num_decoder_layers`.
 No new large-scale training recipes are supplied.
 
+## Training memory
+
+Set `checkpoint_loop_loss=True` on `MoLTConfig` or `UMoLTConfig` to recompute
+the vocabulary projection and cross-entropy of intermediate loops during
+backward. This trades one extra head projection per intermediate loop for
+less saved activation memory. The final logits, per-loop losses and feedback
+policy are unchanged. The default is off. Single-loop training and inference
+do not checkpoint the head.
+
 ## Decoding schedules
 
 | `generate(schedule=...)` | Prompt | Each generated token | Supported models |

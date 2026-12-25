@@ -393,3 +393,25 @@ def test_mol_generation_matches_full_prefix_predictions(kind):
             logits, state = model.mol_step(token, state)
     actual = model.generate(prompt, 4, temperature=0, schedule="mol")
     assert torch.equal(actual, expected)
+
+
+@pytest.mark.parametrize("kind", ["r", "kv", "u"])
+@pytest.mark.parametrize("detach", [True, False])
+def test_checkpoint_loop_loss(kind, detach):
+    model = make_model(kind, detach_loop_feedback=detach, num_loops=3,
+                       loop_loss_weights=[1., 0., 2.])
+    ids = torch.randint(0, 31, (2, 5))
+    targets = torch.randint(0, 31, ids.shape)
+    targets[0] = -1
+    expected = model.forward_fixed_loop(ids, targets)
+    expected.loss.backward()
+    grads = [p.grad for p in model.parameters()]
+    model.zero_grad(set_to_none=True)
+    model.config.checkpoint_loop_loss = True
+    actual = model.forward_fixed_loop(ids, targets)
+    torch.testing.assert_close(actual.logits, expected.logits)
+    torch.testing.assert_close(actual.loop_losses, expected.loop_losses)
+    torch.testing.assert_close(actual.loss, expected.loss)
+    actual.loss.backward()
+    for p, grad in zip(model.parameters(), grads):
+        torch.testing.assert_close(p.grad, grad)

@@ -18,6 +18,7 @@ import torch
 from coqpit import Coqpit
 from torch import nn
 from torch.nn import functional as F
+from torch.utils.checkpoint import checkpoint
 
 if __package__:
     from .utils import register_model
@@ -62,6 +63,7 @@ class UMoLTConfig(Coqpit):
     num_loops: int = 2
     num_eval_loops: int = 2
     detach_loop_feedback: bool = True
+    checkpoint_loop_loss: bool = False
     loop_loss_weights: List[float] = field(default_factory=lambda: [1.0, 2.0])
     # None: all encoder layers use Loop KV; MoLA readers follow Loop KV layers.
     loop_kv_layers: Optional[List[int]] = None
@@ -158,6 +160,23 @@ def _rope(x, positions, theta):
     y = x.to(dtype)
     left, right = y.chunk(2, dim=-1)
     return (y * cos + torch.cat((-right, left), dim=-1) * sin).to(x.dtype)
+
+
+def _loop_prediction(head, hidden, targets, recompute):
+    """Only the final logits escape the loop. Recompute earlier projections in backward."""
+    if targets is None:
+        return head(hidden).float(), None
+
+    def project(x):
+        logits = head(x).float()
+        # BlaGPT supplies shifted targets. An entirely masked batch has zero loss.
+        ce = F.cross_entropy(logits.flatten(0, 1), targets.reshape(-1),
+                             ignore_index=-1, reduction="sum")
+        return None if recompute else logits, ce / (targets != -1).sum().clamp_min(1)
+
+    if recompute and torch.is_grad_enabled():
+        return checkpoint(project, hidden, use_reentrant=False)
+    return project(hidden)
 
 
 def _append_kv(previous, current):
@@ -527,12 +546,11 @@ class UMoLT(nn.Module):
             # Decoder output never enters Loop KV, so unsupervised intermediate decoders can be skipped.
             if targets is not None or r == loops - 1:
                 hidden = self.decoder(residual, loop_output, positions, last_token_only=last_token_only)
-                logits = self.lm_head(self.prediction_norm(hidden)).float()
-                if targets is not None:
-                    # BlaGPT provides x[t+1] at targets[t]; do not shift a second time.
-                    token_losses = F.cross_entropy(logits.flatten(0, 1), targets.reshape(-1),
-                                                   ignore_index=-1, reduction="sum")
-                    losses.append(token_losses / (targets != -1).sum().clamp_min(1))
+                logits, ce = _loop_prediction(
+                    self.lm_head, self.prediction_norm(hidden), targets,
+                    cfg.checkpoint_loop_loss and self.training and r < loops - 1)
+                if ce is not None:
+                    losses.append(ce)
             prev_loop_output = (loop_output.detach() if cfg.detach_loop_feedback else loop_output)
         loss = None
         if losses:
